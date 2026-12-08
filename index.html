@@ -653,6 +653,12 @@ button,.tbtn,.ff-req-item,.mgr-req-item,.role-tab,.pf-leg,.adm-filter-btn,.mgr-f
   .rec-box{border-radius:24px 24px 0 0;margin:0;max-height:95vh;}
   .ov{padding:0;align-items:flex-end;}
 }
+
+/* ── Credit line (bottom centre, every screen) ─────────────────────────── */
+#aciCredit{position:fixed;left:0;right:0;bottom:calc(6px + env(safe-area-inset-bottom,0px));z-index:10000;text-align:center;pointer-events:none;user-select:none;-webkit-user-select:none;font-size:10.5px;font-style:italic;font-weight:500;letter-spacing:.09em;line-height:1;color:rgba(100,116,139,.62);}
+body:has(#lockScreen:not([style*="none"])) #aciCredit{color:rgba(255,255,255,.34);}
+@media(max-width:768px){body:has(#dashboard.active) #aciCredit{bottom:calc(66px + env(safe-area-inset-bottom,0px));}}
+@media print{#aciCredit{display:none;}}
 </style>
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -667,6 +673,7 @@ button,.tbtn,.ff-req-item,.mgr-req-item,.role-tab,.pf-leg,.adm-filter-btn,.mgr-f
   <meta http-equiv="Pragma" content="no-cache">
 </head>
 <body>
+<div id="aciCredit">Prepared by Nasim</div>
 
 <!-- LOCK — Multi-role login -->
 <div id="lockScreen">
@@ -1332,6 +1339,12 @@ function fetchSheet1(forceRefresh){
   });
 }
 function fetchSheet2(){ return authFetch(AUTH_URL, {action:'getSheet2Data'}); }
+
+// Ask the server for ONE vehicle. The server checks the user's area, so the
+// phone never downloads the full customer lists (Field Force / Manager).
+function lookupVehicleOnServer(code){
+  return authFetch(AUTH_URL, {action:'lookupVehicle', code:code});
+}
 
 // ── SHEET 2 HELPERS ───────────────────────────────────────────────────────────
 // Normalise a Sheet2 row so its keys match the Sheet1/KEYS convention
@@ -2680,6 +2693,7 @@ function loadSession(){
 }
 function clearSession(){
   SESSION = null;
+  window._adminFieldView = false;
   sessionStorage.removeItem('aci_session');
   sessionStorage.removeItem('aci_stoken');
 }
@@ -2978,13 +2992,8 @@ function onLoginSuccess(session){
   document.getElementById('lockErr').style.display='none';
   document.getElementById('lockAtt').style.display='none';
 
-  // Preload Sheet1 in background for faster subsequent searches.
-  // Admin and HQ are excluded here because their own load function (called
-  // right below) already fetches Sheet1 itself — without this, those logins
-  // were firing two identical ~8,000-row requests to Apps Script at once.
-  if(session.role !== 'admin' && session.role !== 'hq' && (!all || !all.length)){
-    fetchSheet1().then(function(d){ if(Array.isArray(d)) all=d; }).catch(function(){});
-  }
+  // Field Force and Manager no longer download the full customer lists.
+  // Their searches ask the server for one vehicle at a time (lookupVehicle).
 
   if(session.role === 'admin'){
     // Admin goes to existing preface + full dashboard
@@ -3011,6 +3020,8 @@ function onLoginSuccess(session){
 
 // ── FIELD FORCE: CHOICE SCREEN ────────────────────────────────────────────────
 function showFFChoice(session){
+  // Admin using the Field Force tab: look and search only (no Submit)
+  window._adminFieldView = !!session.adminView;
   const initials = (session.name||'F').split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase();
   document.getElementById('choiceAvatar').textContent = initials;
   document.getElementById('choiceUserName').textContent = session.name || session.staffId;
@@ -3045,7 +3056,7 @@ function openDnpLookup(fromId){
   document.getElementById(fromId).classList.remove('active');
   document.getElementById('dnpHome').classList.add('active');
   document.getElementById('dnpScopeNote').textContent =
-    (SESSION && SESSION.role==='field') ? 'Showing vehicles in your own area only' : 'Showing vehicles in all areas';
+    (SESSION && SESSION.role==='field' && !SESSION.adminView) ? 'Showing vehicles in your own area only' : 'Showing vehicles in all areas';
   document.getElementById('dnpSearchInput').value = '';
   var out = document.getElementById('dnpSearchResult');
   out.innerHTML = ''; out.style.display = 'none';
@@ -3211,7 +3222,7 @@ async function ffSearchVehicle(){
   // area code letters. Supports officers with multiple codes (e.g. "H,C" in the
   // AreaCode column) — the vehicle just needs to match any one of them.
   const oCodes = (SESSION.areaCode||'').toUpperCase().split(',').map(c=>c.trim()).filter(Boolean);
-  const matchesTerritory = !oCodes.length || oCodes.some(c=>input.startsWith(c));
+  const matchesTerritory = window._adminFieldView || !oCodes.length || oCodes.some(c=>input.startsWith(c));
   if(!matchesTerritory){
     showFFSearchMsg('ineligible','This vehicle is not in your territory. Your code'+(oCodes.length>1?'s are':' is')+' <strong>'+oCodes.join(', ')+'</strong>.');
     ffFoundVehicle = null; return;
@@ -3223,24 +3234,19 @@ async function ffSearchVehicle(){
 
   btn.disabled=true; btn.textContent='Searching...'; ffFoundVehicle=null;
   try{
-    let vehicle = null;
-    // Search Sheet1 first
-    const s1 = await fetchSheet1();
-    if(s1&&s1.length) vehicle = s1.find(r=>(r['Code']||'').toUpperCase()===input);
-    if(vehicle) vehicle['_src']='sent';
-
-    // Fallback Sheet2 — uses the cached loader (loaded once, reused after)
-    if(!vehicle){
-      const s2 = await loadSheet2();
-      if(s2&&s2.length){
-        const raw = s2.find(r=>(r['Code']||'').toUpperCase()===input);
-        if(raw){
-          vehicle = Object.assign({}, raw);
-          vehicle['_src']='alldata';
-        }
-      }
+    // Ask the server for this one vehicle (it checks the officer's area too)
+    const lk = await lookupVehicleOnServer(input);
+    if(lk && lk.error){ showFFSearchMsg('error', lk.error); return; }
+    if(lk && lk.notInTerritory){
+      const sc = lk.codes||[];
+      showFFSearchMsg('ineligible','This vehicle is not in your territory. Your code'+(sc.length>1?'s are':' is')+' <strong>'+sc.join(', ')+'</strong>.');
+      ffFoundVehicle = null; return;
     }
-
+    let vehicle = null;
+    if(lk && lk.found && lk.vehicle){
+      vehicle = (lk.vehicle['_src']==='alldata') ? normaliseS2Row(lk.vehicle) : lk.vehicle;
+      vehicle['_src'] = lk.vehicle['_src'];
+    }
     if(!vehicle){ showFFSearchMsg('ineligible','Vehicle code <strong>'+input+'</strong> not found.'); return; }
 
     // Block requisitions for vehicles whose papers are already Sent/Delivered —
@@ -3338,7 +3344,7 @@ function showFFVehicleFound(v, code){
     '</div>' +
     '<div style="font-size:11px;color:var(--blue);font-weight:600;margin-top:6px;">Tap to view full details →</div>' +
     '</div>' +
-    '<button class="ff-req-submit-btn" style="margin-top:8px;" onclick="openReqModal()">Submit Requisition for this Vehicle</button>';
+    (window._adminFieldView ? '' : '<button class="ff-req-submit-btn" style="margin-top:8px;" onclick="openReqModal()">Submit Requisition for this Vehicle</button>');
 }
 
 function openReqModal(){
@@ -3446,14 +3452,7 @@ async function loadFFRequisitions(){
       '</div>';
   }
   try{
-    // Load Sheet1 and requisitions in PARALLEL
-    var results = await Promise.all([
-      authFetch(AUTH_URL,{action:'getMyRequisitions',token:TOKEN,staffId:SESSION.staffId}),
-      (!all||!all.length) ? fetchSheet1() : Promise.resolve(all)
-    ]);
-    var reqResult  = results[0];
-    var sheet1Data = results[1];
-    if(Array.isArray(sheet1Data)) all = sheet1Data;
+    var reqResult = await authFetch(AUTH_URL,{action:'getMyRequisitions',token:TOKEN,staffId:SESSION.staffId});
     ffRequisitions = (reqResult.rows||[]).reverse();
     // Cache for next time
     try{ sessionStorage.setItem(cacheKey, JSON.stringify(ffRequisitions)); }catch(e){}
@@ -3732,14 +3731,8 @@ async function loadCourierDetails(vehicleCode, containerId){
   var box = document.getElementById(containerId);
   if(!box || !vehicleCode) return;
   try{
-    var sheet1 = await fetchSheet1();
-    var match = null;
-    var codeUp = String(vehicleCode).toUpperCase();
-    if(Array.isArray(sheet1)){
-      for(var i=0; i<sheet1.length; i++){
-        if(String(sheet1[i]['Code']||'').toUpperCase() === codeUp){ match = sheet1[i]; break; }
-      }
-    }
+    var lk = await lookupVehicleOnServer(String(vehicleCode).toUpperCase());
+    var match = (lk && lk.found && lk.vehicle && lk.vehicle['_src']==='sent') ? lk.vehicle : null;
     if(!match || !match['Date of Courier']){
       box.innerHTML = '<div style="font-size:11px;color:var(--text3);">No courier record found yet for this vehicle in Sent Status.</div>';
       return;
@@ -3874,7 +3867,7 @@ function loadManagerPanel(){
 }
 
 // ── MANAGER: CHECK VEHICLE STATUS ─────────────────────────────────────────────
-// (No territory restriction — managers can look up any vehicle. Read-only:
+// (Area is checked on the server using the manager's codes. Read-only:
 // managers don't submit requisitions, so no "Submit" button here.)
 async function mgrSearchVehicle(){
   const input = document.getElementById('mgrSearchInput').value.trim().toUpperCase();
@@ -3883,22 +3876,14 @@ async function mgrSearchVehicle(){
 
   btn.disabled=true; btn.textContent='Searching...';
   try{
+    const lk = await lookupVehicleOnServer(input);
+    if(lk && lk.error){ showMgrSearchMsg(lk.error); return; }
+    if(lk && lk.notInTerritory){ showMgrSearchMsg('This vehicle is not in your area.'); return; }
     let vehicle = null;
-    const s1 = await fetchSheet1();
-    if(s1&&s1.length) vehicle = s1.find(r=>(r['Code']||'').toUpperCase()===input);
-    if(vehicle) vehicle['_src']='sent';
-
-    if(!vehicle){
-      const s2 = await loadSheet2();
-      if(s2&&s2.length){
-        const raw = s2.find(r=>(r['Code']||'').toUpperCase()===input);
-        if(raw){
-          vehicle = Object.assign({}, raw);
-          vehicle['_src']='alldata';
-        }
-      }
+    if(lk && lk.found && lk.vehicle){
+      vehicle = (lk.vehicle['_src']==='alldata') ? normaliseS2Row(lk.vehicle) : lk.vehicle;
+      vehicle['_src'] = lk.vehicle['_src'];
     }
-
     if(!vehicle){ showMgrSearchMsg('Vehicle code <strong>'+input+'</strong> not found.'); return; }
     vehicle['_code'] = input;
 
